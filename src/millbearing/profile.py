@@ -1,0 +1,14 @@
+rolling_TITLE = '冷轧辊系振动换辊裁决'
+rolling_ROLE = '冷轧产线设备主管'
+rolling_DOCUMENT = '辊系换辊单'
+rolling_OUTCOME = '换辊窗口超限概率'
+rolling_UNIT = '概率'
+rolling_ACTION = '签发换辊作业'
+rolling_HOLD = '挂起缺失辊号工单'
+rolling_BASE_CAPACITY = 220
+rolling_CAPACITY_LABEL = '维修工位分钟'
+rolling_AREA_NAMES = ('单机架', '入口辊组', '出口辊组')
+rolling_BRIEF = '振动换辊按现有工位编组，传感器与辊号冲突时交主管核对。'
+rolling_FIELDS = (('rms_band', '振动均方根', '1', '28'), ('oil_heat', '轴承油温增量', '1', '23'), ('strip_speed', '带钢速度档', '3', '48'), ('run_hours', '辊系服役时长', '5', '50'))
+rolling_ALGORITHM = 'discriminant'
+rolling_CLASSIFICATION = True
