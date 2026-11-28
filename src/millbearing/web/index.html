@@ -16,6 +16,13 @@
   <form id="controls" class="tools">
     <label for="capacity">维修工位分钟<input id="capacity" type="number" min="0" max="5000" required></label>
     <label for="unavailable">停用分区<select id="unavailable"><option value="">无</option></select></label>
+    <fieldset class="margins" aria-label="读数误差范围（±半宽，四项同时参与角点试算）">
+      <legend>读数误差范围 ±</legend>
+      <label for="margin-rms_band">振动均方根<input id="margin-rms_band" type="number" min="0" max="224" step="0.1" value="0"></label>
+      <label for="margin-oil_heat">轴承油温增量<input id="margin-oil_heat" type="number" min="0" max="184" step="0.1" value="0"></label>
+      <label for="margin-strip_speed">带钢速度档<input id="margin-strip_speed" type="number" min="0" max="384" step="0.1" value="0"></label>
+      <label for="margin-run_hours">辊系服役时长<input id="margin-run_hours" type="number" min="0" max="400" step="0.1" value="0"></label>
+    </fieldset>
     <button type="submit" id="preview">重算方案</button>
     <button type="button" class="secondary" id="export">下载 CSV</button>
     <button type="button" class="secondary" id="issue" disabled>签发方案</button>

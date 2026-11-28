@@ -1,5 +1,6 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 import json
 from .profile import rolling_CLASSIFICATION, rolling_BASE_CAPACITY
@@ -12,6 +13,7 @@ from .roll_validation.service import rolling_calibrate, rolling_evaluate, rollin
 from .stand_drift.service import rolling_watch, rolling_conditional_population, rolling_isolate_mix, rolling_paired_historical_reasons, rolling_observable_shift_alerts
 from .roll_crew.service import rolling_build_plan, rolling_judge, rolling_affected, rolling_reserve_sensitivity, rolling_availability_impact
 from .maintenance_permit.service import rolling_fingerprint
+from .measurement_uncertainty.service import rolling_audit_ticket, rolling_coerce_profile
 
 rolling_DATA = Path(__file__).resolve().parents[2]/'sample_data'
 rolling_DEFAULT_INPUT = rolling_DATA/'millbearing-business-export.csv'
@@ -46,6 +48,25 @@ class Session:
                                 for ticket in self.replay.live)
         self.data_key = rolling_fingerprint({'payload':self.source.digest,'window':raw_clock,
                                      'estimator':self.model.describe(),'policy':'millbearing-1'})
+        self._seen_areas = {row.area for row in rolling_training}
+
+    @lru_cache(maxsize=8)
+    def uncertainty_view(self, profile_key):
+        """按录入的误差范围重算逐单角点试算，并把稳健风险合并回候选单。"""
+        profile = rolling_coerce_profile(dict(zip(('rms_band','oil_heat','strip_speed','run_hours'),profile_key,strict=True)))
+        audits = {}
+        enriched = []
+        for ticket, candidate in zip(self.replay.live, self.candidates, strict=True):
+            audit = rolling_audit_ticket(ticket, self.model, self.calibration, self.geometry,
+                                         self._seen_areas, profile)
+            audits[ticket.reference] = audit
+            merged_reasons = candidate.reasons + audit.reasons
+            uncertainty = {'margins': profile.public(), 'corner_count': audit.corner_count,
+                           'supported_count': audit.supported_count,
+                           'robust_risk': audit.robust_risk}
+            enriched.append(replace(candidate, reasons=merged_reasons,
+                                    risk_value=audit.robust_risk, uncertainty=uncertainty))
+        return profile, tuple(enriched), audits
 
     def evidence(self):
         return {'source': {'delivered':self.source.delivery_count,'accepted':len(self.source.rows),
@@ -73,31 +94,38 @@ class Session:
                 'capacity_sensitivity':rolling_reserve_sensitivity(self.candidates,rolling_BASE_CAPACITY,()),
                 'area_impact':rolling_availability_impact(self.candidates,rolling_BASE_CAPACITY)}
 
-    def preview(self, capacity=rolling_BASE_CAPACITY, unavailable=()):
-        scenario = {'capacity':capacity,'unavailable':sorted(set(unavailable))}
-        plan = rolling_build_plan(self.candidates,capacity,scenario['unavailable'])
+    def preview(self, capacity=rolling_BASE_CAPACITY, unavailable=(), uncertainty=None):
+        profile = rolling_coerce_profile(uncertainty)
+        _, candidates, _ = self.uncertainty_view(profile.key())
+        scenario = {'capacity':capacity,'unavailable':sorted(set(unavailable)),
+                    'uncertainty':profile.public()}
+        plan = rolling_build_plan(candidates,capacity,scenario['unavailable'])
         key = rolling_fingerprint({'source':self.data_key,'scenario':scenario})
         return key, plan, scenario
 
-    def document(self, capacity=rolling_BASE_CAPACITY, unavailable=()):
-        key,plan,scenario = self.preview(capacity,unavailable)
+    def document(self, capacity=rolling_BASE_CAPACITY, unavailable=(), uncertainty=None):
+        key,plan,scenario = self.preview(capacity,unavailable,uncertainty)
         return {'scenario':scenario,'fingerprint':key,'summary':plan.summary(),
                 'queue':[rolling_item.public() for rolling_item in plan.queue], 'evidence':self.evidence()}
 
-    def explain(self, reference):
+    def explain(self, reference, uncertainty=None):
         source = self.by_reference[reference]
+        profile = rolling_coerce_profile(uncertainty)
+        _, _, audits = self.uncertainty_view(profile.key())
         ticket = next(rolling_item for rolling_item in self.candidates if rolling_item.reference==reference)
         return {**ticket.public(),'record':source.public(),
                 'revisions':rolling_revision_chain(self.source.rows,reference,self.clock.scored),
                 'sensitivity':rolling_local_sensitivity(self.model,self.live_signals[reference]),
                 'measurement_bounds':rolling_measurement_uncertainty(self.model,rolling_perturbation_paths(source,self.geometry)),
                 'importance':rolling_attribution_breakdown(self.model,self.live_signals[reference]),
+                'uncertainty_audit':audits[reference].public() if profile.active else None,
                 'cutoff_transition':rolling_cutoff_comparison(self.source.rows,reference,self.clock.calibration_end,self.clock.scored)}
 
     def rejection_manifest(self):
         return [asdict(rolling_item) for rolling_item in self.source.rejected]
 
-    def difference(self, capacity, unavailable):
+    def difference(self, capacity, unavailable, uncertainty=None):
+        profile = rolling_coerce_profile(uncertainty)
         before = self.preview()[1]
-        after = self.preview(capacity,unavailable)[1]
+        after = self.preview(capacity,unavailable,profile)[1]
         return {'before':before.summary(),'after':after.summary(),'changed':rolling_affected(before,after)}

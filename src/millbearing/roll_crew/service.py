@@ -1,7 +1,7 @@
 from collections import Counter
 from .contracts import rolling_Placement
 from .rules import rolling_judge, rolling_demand_and_limits
-from .solver import rolling_ranking, rolling_reconcile
+from .solver import rolling_ranking, rolling_reconcile, rolling_choose_schedule, rolling_edd_feasible
 from ..profile import rolling_AREA_NAMES
 
 
@@ -11,26 +11,65 @@ def rolling_build_plan(candidates, budget, excluded=()):
     scope = set(excluded)
     if scope.difference(rolling_AREA_NAMES):
         raise ValueError('不可用分区不存在')
-    rolling_remaining = budget
+
+    candidates = tuple(candidates)
+    ranked = rolling_ranking(candidates)
+    placements = {}
     quantities = Counter()
-    placements = []
-    rolling_sequence = 0
-    for rolling_item in rolling_ranking(candidates):
+
+    # 规则顺序固定：硬复核 → 分区暂停 → 低于处置阈值 → 容量/窗口优化。
+    for rolling_item in ranked:
         if rolling_item.reasons:
-            rolling_placement = rolling_Placement(rolling_item,'manual',0,None,rolling_item.reasons)
+            placements[rolling_item.reference] = rolling_Placement(
+                rolling_item, 'manual', 0, None, rolling_item.reasons)
         elif rolling_item.area in scope:
-            rolling_placement = rolling_Placement(rolling_item,'held',0,None,('AREA_UNAVAILABLE',))
+            placements[rolling_item.reference] = rolling_Placement(
+                rolling_item, 'held', 0, None, ('AREA_UNAVAILABLE',))
         elif rolling_item.prediction < rolling_item.cutoff:
-            rolling_placement = rolling_Placement(rolling_item,'monitor',0,None,('BELOW_ACTION_THRESHOLD',))
-        elif rolling_item.request > rolling_remaining:
-            rolling_placement = rolling_Placement(rolling_item,'waiting',0,None,('CAPACITY_SHORTFALL',))
+            placements[rolling_item.reference] = rolling_Placement(
+                rolling_item, 'monitor', 0, None, ('BELOW_ACTION_THRESHOLD',))
+
+    actionable = [rolling_item for rolling_item in ranked
+                  if rolling_item.reference not in placements]
+    selected, objective = rolling_choose_schedule(actionable, budget)
+
+    # 逐个核对落选项：把该单先放入排程，再在剩余容量内为其余单据求最优可行解。
+    # EDD 前缀条件要求：排在该单窗口内的伴随单总工时，连同该单自身，不超过其窗口；
+    # 因此伴随单的可用容量同时受剩余工位分钟和该单窗口约束。
+    # 若连“该单独占”都无法通过容量与窗口核对，属处置窗口不可行；
+    # 否则该单本可排入，只是在风险最大化竞争中落选，记为容量不足等待。
+    waiting_reasons = {}
+    for rolling_item in actionable:
+        if rolling_item.reference in selected:
+            continue
+        if rolling_item.request > min(budget, rolling_item.deadline):
+            waiting_reasons[rolling_item.reference] = 'DEADLINE_INFEASIBLE'
+            continue
+        companions = [other for other in actionable
+                      if other.reference != rolling_item.reference]
+        companion_capacity = min(budget - rolling_item.request, rolling_item.deadline)
+        companion_refs, _ = rolling_choose_schedule(companions, companion_capacity)
+        companion_plan = [other for other in companions if other.reference in companion_refs]
+        if rolling_edd_feasible([rolling_item, *companion_plan]):
+            waiting_reasons[rolling_item.reference] = 'CAPACITY_SHORTFALL'
         else:
+            waiting_reasons[rolling_item.reference] = 'DEADLINE_INFEASIBLE'
+
+    rolling_sequence = 0
+    for rolling_item in rolling_ranking(actionable):
+        if rolling_item.reference in selected:
             rolling_sequence += 1
-            rolling_remaining -= rolling_item.request
             quantities[rolling_item.area] += rolling_item.request
-            rolling_placement = rolling_Placement(rolling_item,'scheduled',rolling_item.request,rolling_sequence,('CAPACITY_RESERVED',))
-        placements.append(rolling_placement)
-    return rolling_reconcile(placements,budget,quantities)
+            placements[rolling_item.reference] = rolling_Placement(
+                rolling_item, 'scheduled', rolling_item.request,
+                rolling_sequence, ('CAPACITY_RESERVED',))
+        else:
+            reason = waiting_reasons[rolling_item.reference]
+            placements[rolling_item.reference] = rolling_Placement(
+                rolling_item, 'waiting', 0, None, (reason,))
+
+    ordered = [placements[rolling_item.reference] for rolling_item in ranked]
+    return rolling_reconcile(tuple(ordered), budget, quantities, objective)
 
 
 def rolling_affected(before, after):

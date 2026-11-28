@@ -4,7 +4,9 @@ const $ = id => document.getElementById(id);
 const statusLabels = {scheduled:'已排入',manual:'人工复核',waiting:'等待容量',monitor:'持续观测',held:'分区暂停'};
 const reasonLabels = {AREA_UNAVAILABLE:'分区暂停',CAPACITY_SHORTFALL:'容量不足',BELOW_ACTION_THRESHOLD:'低于处置阈值',
   CAPACITY_RESERVED:'已预留容量',OUTSIDE_READING_ENVELOPE:'读数超出适用范围',AREA_WITHOUT_HISTORY:'分区缺少历史',
-  OUTSIDE_TRAINING_SUPPORT:'超出训练支持',CALIBRATION_REVIEW:'校准样本不足'};
+  OUTSIDE_TRAINING_SUPPORT:'超出训练支持',CALIBRATION_REVIEW:'校准样本不足',
+  DEADLINE_INFEASIBLE:'处置窗口内无法完工',UNCERTAINTY_OUT_OF_SCOPE:'误差角点全部超出模型适用范围'};
+const marginFields = ['rms_band','oil_heat','strip_speed','run_hours'];
 const numbers = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 let catalog, active, selected = '', revision = 0, serial = 0, operatorKey = '', ready = false;
 
@@ -28,12 +30,15 @@ async function request(path, options) {
 const post = (path, value) => request(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});
 const formatted = value => value == null ? '—' : numbers.format(value);
 const forecast = value => catalog.unit === '概率' ? `${formatted(value*100)}%` : formatted(value);
-const inputs = () => ({capacity:Number($('capacity').value),unavailable:$('unavailable').value ? [$('unavailable').value] : []});
+const margins = () => Object.fromEntries(marginFields.map(field => [field, Number($('margin-'+field).value) || 0]));
+const inputs = () => ({capacity:Number($('capacity').value),unavailable:$('unavailable').value ? [$('unavailable').value] : [],
+  uncertainty:margins()});
 
 function metrics() {
   const {summary,evidence} = active;
   const markers = [[catalog.capacity_label,summary.used + ' / ' + summary.capacity],
     ['排入 / 待复核',(summary.states.scheduled||0)+' / '+(summary.states.manual||0)],
+    ['入选稳健风险和',forecast(summary.objective)],
     ['留出 '+evidence.validation.metric,formatted(evidence.validation.model)],
     ['交付隔离',evidence.source.rejected+' 筆']];
   $('metrics').replaceChildren(...markers.map(([label,value])=>{
@@ -85,18 +90,30 @@ async function inspect(reference){
   const reasons=entry.resolution.map(code=>reasonLabels[code]||code).join(' · ');
   record.replaceChildren(title,node('p',`${statusLabels[entry.state]} · ${reasons}`));
   const evidence=node('dl',undefined,'evidence-grid');
-  for(const [term,measure] of [[catalog.outcome,forecast(entry.prediction)],['适用区间',entry.band.map(forecast).join('–')],
+  for(const [term,measure] of [[catalog.outcome,forecast(entry.prediction)],['最低超限概率（稳健风险）',forecast(entry.robust_risk)],
+    ['适用区间',entry.band.map(forecast).join('–')],
     ['请求 / 预留',`${entry.request} / ${entry.units}`],['处置窗口',`${entry.deadline} 分钟`]]){
     const group=node('div');group.append(node('dt',term),node('dd',measure));evidence.append(group);
   }
   record.append(evidence);
   const requestNumber=++serial;
   try {
-    const item=await request('/api/records/'+encodeURIComponent(reference));
+    const params=new URLSearchParams(margins());
+    const item=await request('/api/records/'+encodeURIComponent(reference)+'?'+params);
     if(requestNumber!==serial)return;
     const fields=node('details');fields.append(node('summary','实测与本单模型响应'));
     fields.append(table(['读数','原始值','局部响应'],item.signals.map((field,pos)=>[
       field.field,formatted(field.raw),formatted(item.sensitivity[pos].difference)])));
+    if(item.uncertainty_audit){
+      const audit=node('details');
+      audit.append(node('summary',`误差角点试算（${item.uncertainty_audit.supported_count}/${item.uncertainty_audit.corner_count} 个角点在适用范围内）`));
+      audit.append(table(['角点方向','偏移后读数','超限概率','适用范围'],item.uncertainty_audit.corners.map(corner=>[
+        corner.directions.map(step=>step>0?'+':'−').join(''),
+        corner.readings.join(' / '),
+        forecast(corner.probability),
+        corner.in_support?'在内':(corner.support_reasons.join(' · ')||'零界截断')])));
+      record.append(audit);
+    }
     const revisions=node('details');revisions.append(node('summary',`单据修订链（${item.revisions.length}）`));
     revisions.append(table(['版本','状态','到达'],item.revisions.map(rev=>[rev.revision,rev.state,rev.received])));
     record.append(fields,revisions);
@@ -112,12 +129,14 @@ function render(report){
   active=report;ready=true;operatorKey='';
   $('issue').disabled=false;$('export').disabled=false;
   $('capacity').value=report.scenario.capacity;$('unavailable').value=report.scenario.unavailable[0]||'';
+  for(const field of marginFields)$('margin-'+field).value=report.scenario.uncertainty[field] ?? 0;
   metrics();renderRows();renderModel();charts();
   inspect(report.queue.some(row=>row.reference===selected)?selected:report.queue[0]?.reference);
 }
-function dirty(){ ready=false;$('issue').disabled=true;$('export').disabled=true;say('容量或分区已变更，请重算方案。'); }
+function dirty(){ ready=false;$('issue').disabled=true;$('export').disabled=true;say('容量、分区或误差范围已变更，请重算方案。'); }
 $('capacity').addEventListener('input',dirty);
 $('unavailable').addEventListener('change',dirty);
+for(const field of marginFields)$('margin-'+field).addEventListener('input',dirty);
 for(const id of ['area','state'])$(id).addEventListener('change',renderRows);
 $('rows').addEventListener('click',event=>inspect(event.target.closest('button')?.dataset.reference));
 $('controls').addEventListener('submit',async event=>{
@@ -130,6 +149,7 @@ $('export').addEventListener('click',()=>{
   if(!ready)return;
   const query=new URLSearchParams({capacity:active.scenario.capacity});
   active.scenario.unavailable.forEach(area=>query.append('unavailable',area));
+  for(const [field,value] of Object.entries(active.scenario.uncertainty))query.set(field,value);
   const link=node('a');link.href='/api/export?'+query;link.download='';document.body.append(link);link.click();link.remove();
 });
 $('issue').addEventListener('click',()=>{
